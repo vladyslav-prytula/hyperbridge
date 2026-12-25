@@ -244,8 +244,14 @@ async fn trigger_sign_broadcast(
 	);
 
 	// Step 1: Estimate energy requirements
-	let estimated_energy =
-		estimate_transaction_energy(client, &handler_address, calldata_hex).await?;
+	let estimated_energy = estimate_transaction_energy(
+		&client.tron_api,
+		&client.owner_address,
+		&handler_address,
+		calldata_hex,
+		client.fee_limit,
+	)
+	.await?;
 
 	log::trace!(target: crate::LOG_TARGET, "Estimated energy: {}", estimated_energy);
 
@@ -464,9 +470,8 @@ fn decode_revert_message(info: &TransactionInfo) -> String {
 
 /// Small helper to POST JSON to a TRON endpoint and deserialize the response.
 ///
-/// This is used instead of [`TronApi::trigger_smart_contract`] because we need
-/// to send a `data` field (raw calldata) which the existing
-/// [`TriggerContractRequest`](api::TriggerContractRequest) does not expose.
+/// This is used instead of [`TronApi::trigger_smart_contract`] to send a
+/// [`TriggerWithDataRequest`], which carries only raw calldata.
 async fn post_json<Req: Serialize, Res: serde::de::DeserializeOwned>(
 	base_url: &str,
 	path: &str,
@@ -506,6 +511,11 @@ async fn post_json<Req: Serialize, Res: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::api::TronApiConfig;
+	use std::{
+		io::{BufRead, BufReader, Read, Write},
+		net::TcpListener,
+	};
 
 	#[test]
 	fn test_extract_commitment_hashes_empty_logs() {
@@ -585,39 +595,102 @@ mod tests {
 		};
 		assert_eq!(decode_revert_message(&info), "OUT_OF_ENERGY");
 	}
+
+	/// Serves one `triggerConstantContract` request the way a TRON node does: with an empty
+	/// `function_selector` the calldata is read from `data` only, and `energy_used` includes
+	/// `energy_penalty`. The numbers are from a USDT transfer on mainnet.
+	fn serve_constant_call(listener: TcpListener) {
+		let (mut stream, _) = listener.accept().unwrap();
+		let mut reader = BufReader::new(stream.try_clone().unwrap());
+		let mut content_length = 0;
+		loop {
+			let mut line = String::new();
+			reader.read_line(&mut line).unwrap();
+			if line.trim().is_empty() {
+				break;
+			}
+			if let Some(len) = line.to_lowercase().strip_prefix("content-length:") {
+				content_length = len.trim().parse().unwrap();
+			}
+		}
+		let mut body = vec![0; content_length];
+		reader.read_exact(&mut body).unwrap();
+		let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+		assert_eq!(req["function_selector"], "");
+		let (energy_used, energy_penalty) =
+			if req["data"] == "a9059cbb" { (64_285, 49_635) } else { (191, 147) };
+		let resp = serde_json::json!({
+			"result": { "result": true },
+			"energy_used": energy_used,
+			"energy_penalty": energy_penalty,
+		})
+		.to_string();
+		write!(
+			stream,
+			"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+			resp.len()
+		)
+		.unwrap();
+	}
+
+	#[tokio::test]
+	async fn test_estimate_simulates_calldata_and_counts_penalty_once() {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let tron_api = TronApi::new(TronApiConfig {
+			full_host: format!("http://{}", listener.local_addr().unwrap()),
+			api_key: None,
+			timeout: Duration::from_secs(5),
+		})
+		.unwrap();
+		let server = std::thread::spawn(move || serve_constant_call(listener));
+
+		let energy =
+			estimate_transaction_energy(&tron_api, "41aa", "41bb", "a9059cbb", 1_000_000_000)
+				.await
+				.unwrap();
+		server.join().unwrap();
+
+		// 64_285 with the 20% margin
+		assert_eq!(energy, 77_142);
+	}
 }
 
-/// Estimate the energy and bandwidth required for a transaction.
+/// Estimate the energy required for a transaction.
 ///
-/// Uses `triggerConstantContract` to simulate the transaction and extract
-/// resource usage estimates.
+/// Uses `triggerConstantContract` to simulate the transaction.
 ///
 /// # Arguments
-/// * `client` - The TronClient
+/// * `tron_api` - The TRON native API client
+/// * `owner_address` - The relayer's address, hex-encoded with `41` prefix
+/// * `handler_address` - The handler contract, hex-encoded with `41` prefix
 /// * `calldata_hex` - Hex-encoded calldata (no 0x prefix)
+/// * `fee_limit` - Maximum fee in SUN
 ///
 /// # Returns
-/// A tuple of (estimated_energy, estimated_bandwidth)
+/// The energy used by the simulation plus a 20% margin
 async fn estimate_transaction_energy(
-	client: &TronClient,
+	tron_api: &TronApi,
+	owner_address: &str,
 	handler_address: &str,
 	calldata_hex: &str,
+	fee_limit: u64,
 ) -> anyhow::Result<u64> {
 	log::trace!(target: crate::LOG_TARGET, "Estimating transaction energy");
 
 	// Use triggerConstantContract to simulate the call
 	let trigger_req = TriggerContractRequest {
-		owner_address: client.owner_address.clone(),
+		owner_address: owner_address.to_string(),
 		contract_address: handler_address.to_string(),
 		function_selector: String::new(), // Empty when using raw data
-		parameter: calldata_hex.to_string(),
-		fee_limit: Some(client.fee_limit),
+		parameter: String::new(),
+		data: Some(calldata_hex.to_string()),
+		fee_limit: Some(fee_limit),
 		call_value: Some(0),
 		visible: Some(false),
 	};
 
-	let resp: TriggerConstantContractResponse = client
-		.tron_api
+	let resp: TriggerConstantContractResponse = tron_api
 		.trigger_constant_contract(&trigger_req)
 		.await
 		.context("Failed to estimate transaction energy via triggerConstantContract")?;
@@ -631,7 +704,8 @@ async fn estimate_transaction_energy(
 		));
 	}
 
-	let estimated_energy = resp.energy_used + resp.energy_penalty;
+	// `energy_used` already includes `energy_penalty`
+	let estimated_energy = resp.energy_used;
 
 	// Add 20% safety margin
 	let energy_with_margin = (estimated_energy as f64 * 1.2) as u64;

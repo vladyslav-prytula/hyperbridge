@@ -269,8 +269,13 @@ pub struct TriggerContractRequest {
 	pub contract_address: String,
 	/// Solidity function selector (e.g. `"handleConsensus(address,bytes)"`)
 	pub function_selector: String,
-	/// ABI-encoded parameters as a hex string (**without** `0x` prefix)
+	/// ABI-encoded parameters as a hex string (**without** `0x` prefix).
+	/// The node ignores them when `function_selector` is empty.
 	pub parameter: String,
+	/// Full hex-encoded calldata (selector + ABI params, **without** `0x` prefix).
+	/// Used by the node when `function_selector` is empty.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub data: Option<String>,
 	/// Maximum TRX fee in SUN (1 TRX = 1_000_000 SUN).
 	/// Only meaningful for `triggerSmartContract`.
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -292,10 +297,10 @@ pub struct TriggerConstantContractResponse {
 	/// The result object.
 	#[serde(default)]
 	pub result: TriggerResult,
-	/// Energy used for the simulated execution.
+	/// Total energy used for the simulated execution, including `energy_penalty`.
 	#[serde(default)]
 	pub energy_used: u64,
-	/// Energy penalty, if any.
+	/// The part of `energy_used` added by the dynamic energy model, if any.
 	#[serde(default)]
 	pub energy_penalty: u64,
 }
